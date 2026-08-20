@@ -1,0 +1,20 @@
+[
+  {
+    "prompt": "What is 2 + 2?",
+    "completion": "4"
+  },
+  {
+    "instruction": "Translate to French",
+    "input": "hello",
+    "output": "bonjour"
+  },
+  {
+    "messages": [
+      {"role": "user", "content": "Name a primary color."},
+      {"role": "assistant", "content": "Red"}
+    ]
+  },
+  {
+    "text": "The quick brown fox jumps over the lazy dog."
+  }
+]

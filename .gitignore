@@ -1,0 +1,32 @@
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# training artifacts
+outputs/
+runs/
+wandb/
+checkpoints/
+
+# local model + dataset drops (too large / personal)
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+data.json
+.env
+.env.*
+
+# editors / OS
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+.DS_Store
