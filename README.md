@@ -2,8 +2,10 @@
 
 Drop two files in this folder, then run the script:
 
-1. `LLM.safetensors` — model weights
+1. `LLM.safetensors` — Qwen2.5-0.5B-Instruct weights
 2. `data.json` — training examples
+
+The script is locked to `Qwen/Qwen2.5-0.5B-Instruct` for config, tokenizer, and chat formatting.
 
 ```powershell
 python -m venv .venv
@@ -25,17 +27,7 @@ A JSON array. Each item can use any of these shapes:
 {"text": "..."}
 ```
 
-## Tokenizer
-
-Weights alone are not enough to tokenize text. The script looks next to `LLM.safetensors` for Hugging Face tokenizer files (`tokenizer.json`, `tokenizer.model`, `vocab.json`, …) and `config.json`.
-
-If those are missing, pass a tokenizer (and optionally a config) from Hugging Face:
-
-```powershell
-python finetune.py --tokenizer Qwen/Qwen2.5-1.5B
-```
-
-Use the tokenizer that matches the architecture of your safetensors file.
+Prompt/completion, instruction, and messages examples are wrapped with Qwen's chat template.
 
 ## Useful flags
 

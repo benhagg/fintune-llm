@@ -26,6 +26,7 @@ from transformers import (
 from datasets import Dataset
 
 
+MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
 DEFAULT_WEIGHTS = "LLM.safetensors"
 DEFAULT_DATA = "data.json"
 DEFAULT_OUTPUT = "outputs"
@@ -50,8 +51,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--tokenizer",
         type=str,
-        default=None,
+        default=MODEL_ID,
         help="Folder of tokenizer files, or a Hugging Face model id",
+    )
+    p.add_argument(
+        "--model-id",
+        type=str,
+        default=MODEL_ID,
+        help="Hugging Face id used for config when config.json is not local",
     )
     p.add_argument("--epochs", type=float, default=3.0)
     p.add_argument("--batch-size", type=int, default=1)
@@ -70,29 +77,43 @@ def die(msg: str, code: int = 1) -> None:
     raise SystemExit(code)
 
 
-def example_to_text(ex: dict[str, Any]) -> str:
+def example_to_messages(ex: dict[str, Any]) -> list[dict[str, str]] | None:
     if "messages" in ex and isinstance(ex["messages"], list):
-        parts: list[str] = []
-        for msg in ex["messages"]:
-            role = str(msg.get("role", "user"))
-            content = str(msg.get("content", ""))
-            parts.append(f"{role}: {content}")
-        return "\n".join(parts).strip()
+        return [
+            {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
+            for m in ex["messages"]
+        ]
     if "prompt" in ex and "completion" in ex:
-        return f"{ex['prompt'].rstrip()}\n{ex['completion']}".strip()
+        return [
+            {"role": "user", "content": str(ex["prompt"])},
+            {"role": "assistant", "content": str(ex["completion"])},
+        ]
     if "instruction" in ex:
         instruction = str(ex["instruction"]).strip()
         inp = str(ex.get("input") or "").strip()
+        user = f"{instruction}\n\n{inp}".strip() if inp else instruction
         out = str(ex.get("output") or ex.get("response") or "").strip()
-        if inp:
-            return f"### Instruction:\n{instruction}\n\n### Input:\n{inp}\n\n### Response:\n{out}"
-        return f"### Instruction:\n{instruction}\n\n### Response:\n{out}"
+        return [
+            {"role": "user", "content": user},
+            {"role": "assistant", "content": out},
+        ]
+    return None
+
+
+def example_to_text(ex: dict[str, Any], tokenizer: PreTrainedTokenizerBase) -> str:
+    messages = example_to_messages(ex)
+    if messages is not None:
+        return tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=False,
+        ).strip()
     if "text" in ex:
         return str(ex["text"]).strip()
     die(f"Unrecognized example keys: {sorted(ex.keys())}")
 
 
-def load_examples(path: Path) -> list[str]:
+def load_examples(path: Path) -> list[Any]:
     if not path.is_file():
         die(
             f"Missing {path}. Put a JSON array of examples there "
@@ -106,10 +127,16 @@ def load_examples(path: Path) -> list[str]:
                 break
     if not isinstance(raw, list) or not raw:
         die(f"{path} must be a non-empty JSON array of objects.")
-    texts = [example_to_text(item) for item in raw]
+    return raw
+
+
+def examples_to_texts(
+    raw: list[Any], tokenizer: PreTrainedTokenizerBase
+) -> list[str]:
+    texts = [example_to_text(item, tokenizer) for item in raw]
     texts = [t for t in texts if t]
     if not texts:
-        die(f"{path} produced no usable training strings.")
+        die("Training file produced no usable strings.")
     return texts
 
 
@@ -219,7 +246,7 @@ def infer_config(weights: Path, keys: list[str]) -> Any:
     return LlamaConfig(**kwargs)
 
 
-def resolve_config(weights: Path, explicit: Path | None) -> Any:
+def resolve_config(weights: Path, explicit: Path | None, model_id: str) -> Any:
     candidates: list[Path] = []
     if explicit:
         candidates.append(explicit)
@@ -227,30 +254,20 @@ def resolve_config(weights: Path, explicit: Path | None) -> Any:
     for path in candidates:
         if path.is_dir():
             print(f"Using config from {path}")
-            return AutoConfig.from_pretrained(str(path))
+            return AutoConfig.from_pretrained(str(path), trust_remote_code=True)
         if path.is_file():
             print(f"Using config: {path}")
-            return AutoConfig.from_pretrained(str(path.parent))
-    print("No config.json found; inferring architecture from tensor shapes.")
-    return infer_config(weights, tensor_keys(weights))
+            return AutoConfig.from_pretrained(str(path.parent), trust_remote_code=True)
+    print(f"Loading config from {model_id}")
+    return AutoConfig.from_pretrained(model_id, trust_remote_code=True)
 
 
-def resolve_tokenizer(weights: Path, explicit: str | None) -> PreTrainedTokenizerBase:
-    if explicit:
-        print(f"Loading tokenizer: {explicit}")
-        tok = AutoTokenizer.from_pretrained(explicit, trust_remote_code=True)
-    else:
-        folder = weights.parent
-        if any((folder / name).is_file() for name in TOKENIZER_FILES):
-            print(f"Loading tokenizer from {folder}")
-            tok = AutoTokenizer.from_pretrained(str(folder), trust_remote_code=True)
-        else:
-            die(
-                "No tokenizer found. Weights cannot tokenize text by themselves.\n"
-                "Either drop Hugging Face tokenizer files next to LLM.safetensors,\n"
-                "or pass a matching model id, e.g.:\n"
-                "  python finetune.py --tokenizer Qwen/Qwen2.5-1.5B"
-            )
+def resolve_tokenizer(weights: Path, explicit: str) -> PreTrainedTokenizerBase:
+    folder = weights.parent
+    local = any((folder / name).is_file() for name in TOKENIZER_FILES)
+    source = str(folder) if local else explicit
+    print(f"Loading tokenizer: {source}")
+    tok = AutoTokenizer.from_pretrained(source, trust_remote_code=True)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token or tok.unk_token
     return tok
@@ -331,11 +348,12 @@ def main() -> None:
             f"as LLM.safetensors, or pass --weights."
         )
 
-    texts = load_examples(args.data)
-    print(f"Loaded {len(texts)} examples from {args.data}")
+    raw = load_examples(args.data)
+    print(f"Loaded {len(raw)} examples from {args.data}")
 
-    config = resolve_config(args.weights, args.config)
+    config = resolve_config(args.weights, args.config, args.model_id)
     tokenizer = resolve_tokenizer(args.weights, args.tokenizer)
+    texts = examples_to_texts(raw, tokenizer)
 
     if getattr(config, "vocab_size", None) and len(tokenizer) != config.vocab_size:
         print(
