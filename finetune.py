@@ -45,7 +45,12 @@ TOKENIZER_FILES = (
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="LoRA fine-tune from safetensors + JSON.")
     p.add_argument("--data", type=Path, default=Path(DEFAULT_DATA))
-    p.add_argument("--weights", type=Path, default=Path(DEFAULT_WEIGHTS))
+    p.add_argument(
+        "--weights",
+        type=Path,
+        default=None,
+        help="Optional local safetensors file (defaults to LLM.safetensors if present, otherwise downloads from Hugging Face)",
+    )
     p.add_argument("--output", type=Path, default=Path(DEFAULT_OUTPUT))
     p.add_argument("--config", type=Path, default=None, help="Optional config.json")
     p.add_argument(
@@ -58,7 +63,7 @@ def parse_args() -> argparse.Namespace:
         "--model-id",
         type=str,
         default=MODEL_ID,
-        help="Hugging Face id used for config when config.json is not local",
+        help="Hugging Face id used for config/weights when local weights are not passed",
     )
     p.add_argument("--epochs", type=float, default=3.0)
     p.add_argument("--batch-size", type=int, default=1)
@@ -246,11 +251,23 @@ def infer_config(weights: Path, keys: list[str]) -> Any:
     return LlamaConfig(**kwargs)
 
 
-def resolve_config(weights: Path, explicit: Path | None, model_id: str) -> Any:
+def resolve_weights(weights_arg: Path | None) -> Path | None:
+    if weights_arg is not None:
+        if weights_arg.is_file():
+            return weights_arg
+        die(f"Specified weights file not found: {weights_arg}")
+    default_path = Path(DEFAULT_WEIGHTS)
+    if default_path.is_file():
+        return default_path
+    return None
+
+
+def resolve_config(weights: Path | None, explicit: Path | None, model_id: str) -> Any:
     candidates: list[Path] = []
     if explicit:
         candidates.append(explicit)
-    candidates.append(weights.parent / "config.json")
+    if weights:
+        candidates.append(weights.parent / "config.json")
     for path in candidates:
         if path.is_dir():
             print(f"Using config from {path}")
@@ -262,12 +279,17 @@ def resolve_config(weights: Path, explicit: Path | None, model_id: str) -> Any:
     return AutoConfig.from_pretrained(model_id, trust_remote_code=True)
 
 
-def resolve_tokenizer(weights: Path, explicit: str) -> PreTrainedTokenizerBase:
-    folder = weights.parent
-    local = any((folder / name).is_file() for name in TOKENIZER_FILES)
-    source = str(folder) if local else explicit
-    print(f"Loading tokenizer: {source}")
-    tok = AutoTokenizer.from_pretrained(source, trust_remote_code=True)
+def resolve_tokenizer(weights: Path | None, explicit: str) -> PreTrainedTokenizerBase:
+    if weights is not None:
+        folder = weights.parent
+        if any((folder / name).is_file() for name in TOKENIZER_FILES):
+            print(f"Loading tokenizer from local folder: {folder}")
+            tok = AutoTokenizer.from_pretrained(str(folder), trust_remote_code=True)
+            if tok.pad_token is None:
+                tok.pad_token = tok.eos_token or tok.unk_token
+            return tok
+    print(f"Loading tokenizer: {explicit}")
+    tok = AutoTokenizer.from_pretrained(explicit, trust_remote_code=True)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token or tok.unk_token
     return tok
@@ -289,18 +311,27 @@ def remap_state_dict(state: dict[str, torch.Tensor], model: torch.nn.Module) -> 
     return remapped
 
 
-def load_model(weights: Path, config: Any) -> torch.nn.Module:
-    print(f"Building model from config ({config.model_type})...")
-    model = AutoModelForCausalLM.from_config(config)
-    print(f"Loading weights: {weights}")
-    state = load_file(str(weights))
-    state = remap_state_dict(state, model)
-    missing, unexpected = model.load_state_dict(state, strict=False)
-    if missing:
-        print(f"Missing {len(missing)} keys (showing up to 8): {missing[:8]}")
-    if unexpected:
-        print(f"Unexpected {len(unexpected)} keys (showing up to 8): {unexpected[:8]}")
-    return model
+def load_model(weights: Path | None, config: Any, model_id: str) -> torch.nn.Module:
+    if weights is not None:
+        print(f"Building model from config ({config.model_type})...")
+        model = AutoModelForCausalLM.from_config(config)
+        print(f"Loading local weights: {weights}")
+        state = load_file(str(weights))
+        state = remap_state_dict(state, model)
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        if missing:
+            print(f"Missing {len(missing)} keys (showing up to 8): {missing[:8]}")
+        if unexpected:
+            print(f"Unexpected {len(unexpected)} keys (showing up to 8): {unexpected[:8]}")
+        return model
+    else:
+        print(f"Downloading/loading base model weights from Hugging Face: {model_id}...")
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id,
+            config=config,
+            trust_remote_code=True,
+        )
+        return model
 
 
 def pick_lora_targets(model: torch.nn.Module) -> list[str]:
@@ -342,17 +373,13 @@ def pick_device_args() -> dict[str, Any]:
 
 def main() -> None:
     args = parse_args()
-    if not args.weights.is_file():
-        die(
-            f"Missing {args.weights}. Place the safetensors file in this folder "
-            f"as LLM.safetensors, or pass --weights."
-        )
+    weights_path = resolve_weights(args.weights)
 
     raw = load_examples(args.data)
     print(f"Loaded {len(raw)} examples from {args.data}")
 
-    config = resolve_config(args.weights, args.config, args.model_id)
-    tokenizer = resolve_tokenizer(args.weights, args.tokenizer)
+    config = resolve_config(weights_path, args.config, args.model_id)
+    tokenizer = resolve_tokenizer(weights_path, args.tokenizer)
     texts = examples_to_texts(raw, tokenizer)
 
     if getattr(config, "vocab_size", None) and len(tokenizer) != config.vocab_size:
@@ -361,7 +388,7 @@ def main() -> None:
             "Use a tokenizer that matches these weights."
         )
 
-    model = load_model(args.weights, config)
+    model = load_model(weights_path, config, args.model_id)
     vocab_size = getattr(config, "vocab_size", 0)
     if len(tokenizer) > vocab_size:
         model.resize_token_embeddings(len(tokenizer))

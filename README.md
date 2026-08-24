@@ -1,9 +1,9 @@
 # Local LLM fine-tune
 
-Drop two files in this folder, then run the script:
+Run the fine-tuning script:
 
-1. `LLM.safetensors` — Qwen2.5-0.5B-Instruct weights
-2. `data.json` — training examples
+1. `data.json` — training examples (already included)
+2. `LLM.safetensors` (Optional) — local weights file. If not provided or present, the script automatically downloads `Qwen/Qwen2.5-0.5B-Instruct` from Hugging Face Hub!
 
 The script is locked to `Qwen/Qwen2.5-0.5B-Instruct` for config, tokenizer, and chat formatting.
 
